@@ -1,0 +1,5 @@
+Command pre správny camke LAMMPS:
+
+../../CMAKE/cmake-3.30.3/bin/cmake -DCMAKE_INSTALL_PREFIX=../install/ -DBUILD_MPI=ON -DBUILD_OMP=ON -DPKG_MOLECULE=ON -DPKG_MANYBODY=ON -DPKG_OPENMP=ON -DPKG_ML-MACE=ON -DPKG_QTB=ON ../lammps-29Aug2024/cmake/
+make -j8
+make install

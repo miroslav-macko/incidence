@@ -1,0 +1,255 @@
+# Reset LAMMPS to initial, default conditions
+# -> https://docs.lammps.org/clear.html
+clear
+
+
+# ------------------------------------------------------------------------------
+# General settings of LAMMPS
+# Variable to hold the recoil energy in eV
+variable recEnergy index 1
+
+variable damp equal 0.3
+
+# Variable pointing to the auxiliary files
+variable auxPath index 1
+print "Set auxPath to: ${auxPath}"
+
+# Variable to hold the RNG seed, set from the command line
+variable rnseed index 1
+# Variable to point to a RNG
+variable rn equal ceil(random(1,1000000000,${rnseed})/100000.0)
+print "Set rnseed to: ${rnseed}"
+
+# Set the applied units; for "metal" these are:
+#  - mass = grams/mole
+#  - distance = Angstroms
+#  - time = picoseconds
+#  - energy = eV
+#  - velocity = Angstroms/picosecond
+#  - force = eV/Angstrom
+#  - temperature = Kelvin
+#  - pressure = bars.
+# -> https://docs.lammps.org/units.html
+units    metal
+
+# Defines what properties the atoms have.
+# Style "full" has all available properties:
+#  - coordinates
+#  - velocities
+#  - charges
+#  - atom IDs
+#  - types
+#  - bonds
+#  - angles
+#  - dihedrals
+#  - impropers
+# it's the default style and should be suitable for solids and metals.
+# -> https://docs.lammps.org/atom_style.html
+atom_style      full
+
+
+# ------------------------------------------------------------------------------
+# Define the crystal lattice
+
+# Use periodic boundary conditions in all three dimensions.
+# -> https://docs.lammps.org/boundary.html
+boundary        p p p
+
+# Defines the lattice, has to be compatible with the dimensions.
+# -> https://docs.lammps.org/lattice.html
+read_data ${auxPath}/Al2O3_charge.lmp
+
+# Dimensions of the unit cell, which are needed for later calculations
+# Below, the "cellEdge*" vectors represent the values _a_ and _c_ of the unit cell.
+# The cell edge length _b_ is equal to _a_, but it's rotated by 120deg from the _a_ vector in the xy-plane.
+# Therefore, the vector _b_ has two non-zero entries, _b_ = (-2.3801, 4.122454127, 0); |b| = |a| = 4.7602.
+variable cellEdgeA equal 4.7602
+variable cellEdgeBx equal -2.3801
+variable cellEdgeBy equal 4.122454127
+variable cellEdgeC equal 12.9933
+# Euclidian norms of the a, b, c vectors
+variable normA equal ${cellEdgeA}
+variable normB equal sqrt((v_cellEdgeBx*v_cellEdgeBx)+(v_cellEdgeBy*v_cellEdgeBy))
+variable normC equal ${cellEdgeC}
+
+# Replicate the lattice cell 9 times in a- and b-direction, 5 times in c-direction
+# -> https://docs.lammps.org/replicate.html
+variable repA equal 9
+variable repB equal 9
+variable repC equal 5
+replicate ${repA} ${repB} ${repC}
+
+
+# -------------------------------------------------------------------------------
+# Create a tiny region that just encompasses the PKA atom
+
+# Variables to hold the PKA position (x,y,z) in Angstrom and mass (assumed in units of Dalton Da (same as atomic mass unit u))
+variable pkaX index 1
+variable pkaY index 1
+variable pkaZ index 1
+variable pkaM index 1
+print "Select PKA at position (${pkaX}, ${pkaY}, ${pkaZ})A with mass ${pkaM} u"
+
+# The PKA coordinates read in from the command line are given relative to the
+# _unit_ cell. The complete _simulation_ cell consists of 9x9x5 repetitions
+# of the unit cell. To avoid anisotropies, we choose the innermost unit cell as the
+# cell from which the PKA is sampled.
+# Hence, we have to calculate the offset of the innermost unit cell with respect to
+# the total simulation cell. Use only integers.
+variable offsetA equal 4
+variable offsetB equal 4
+variable offsetC equal 2
+
+# Absolute coordinates of the PKA region: offset of innermost unit cell + PKA position
+# within the unit cell.
+variable shiftX equal (${cellEdgeA}*${offsetA}+${cellEdgeBx}*${offsetB}+${pkaX})
+variable shiftY equal (${cellEdgeBy}*${offsetB}+${pkaY})
+variable shiftZ equal (${cellEdgeC}*${offsetC}+${pkaZ})
+
+# Create the PKA region as a sphere with a radius of 0.2A 
+region PKA sphere ${shiftX} ${shiftY} ${shiftZ} 0.2
+
+# Add the atoms in the region "PKA" to the group "PKA" _statically_,
+# i.e. even if the atoms move out of the original region, they still
+# belong to the group. Here, even if the PKA will move later on, it still
+# belongs to region "PKA".
+# -> https://docs.lammps.org/group.html
+group PKA region PKA
+
+
+# ------------------------------------------------------------------------------
+# Defines the pairwise interactions between the atom species
+# -> https://docs.lammps.org/pair_style.html
+pair_style vashishta
+pair_coeff * * ${auxPath}/alphaAl2O3.vashishta Al O
+
+
+# ------------------------------------------------------------------------------
+# Prepare the simulation cell by thermalising the lattice to a given temperature
+
+# Defines a variable for the temperature bath and sets it to 40mK
+variable tempBath equal 0.040
+
+# Sets random velocities for all particle with temperature "tempBath" and random seed
+print "RN for temperature bath: ${rn}"
+velocity all create 770 ${rn}
+
+variable thermSteps  equal 6000 #=1ps
+
+# Nose-Hoover barostat, which is also responsible for time integration.
+fix barostat all nph nreset 0 ptemp ${tempBath} iso 0 0 $(1000*dt)
+
+# Use quantum thermal bath to control the temperature. No classical thermostat should be used as they don't account
+# for the zero-point energy of the lattice vibrations.
+# f_max: truncates the noise frequency domain such that vibrational modes with frequencies higher than f_max are not
+#        modulated. According to the manual, an appropriate value is 2~3 times the Debye frequency. The Debye
+#        temperature of Al2O3 is 1042K (#28), which corresponds to a Debye frequency of 136.419 ps^-1 (CHECK for 2pi).
+# -> https://docs.lammps.org/fix_qtb.html
+fix thermostat all qtb temp ${tempBath} damp ${damp} seed ${rn} f_max 409.257 N_f 100
+
+# Prints thermodynamic infos every 10 time steps.
+# -> https://docs.lammps.org/thermo.html
+thermo    1
+
+# Sets the thermo style to "custom" and specify manually
+# the thermodynamic infos that will be printed, here:
+# - step = time step
+# - time = simulation time in ps
+# - press = pressure in bar
+# - pe = total potential energy in eV
+# - ke = kinetic energy in eV
+# - etotal = total energy (potential + kinetic) in eV
+# - lx,ly,lz = box lengths in A.
+# -> https://docs.lammps.org/thermo_style.html
+thermo_style    custom step time temp press pe ke etotal lx ly lz enthalpy
+
+# Minimizes the energy of the system down to tolerances in energy of 1e-5 and force also 1-e5eV/A
+# with at most 100 iterations and at most 100 evaluations.
+# ! Not all force fields work with the default settings, see manual:
+# -> https://docs.lammps.org/minimize.html
+minimize 1e-8 1e-8 100 100
+
+# Sets the length of a time step to 0.5fs.
+# -> https://docs.lammps.org/timestep.html
+timestep   0.0005
+
+# Resets the time step counter to 0.
+# -> https://docs.lammps.org/reset_timestep.html
+reset_timestep  0
+
+thermo    10
+
+# Runs for 1000 time steps (=500fs).
+# -> https://docs.lammps.org/run.html
+run ${thermSteps}
+reset_timestep  0
+
+
+###### Calculate velocity of PKA
+
+# Use ${azimuth} and ${zenith} (from the command line) to calculate the direction of the PKA
+variable azimuth index 1
+variable zenith index 1
+variable dirX equal $(sin(v_zenith)*cos(v_azimuth))
+variable dirY equal $(sin(v_zenith)*sin(v_azimuth))
+variable dirZ equal $(cos(v_zenith))
+print "Normalized direction is: (${dirX}, ${dirY}, ${dirZ})"
+print "-> zenith=${zenith} rad"
+print "-> azimuth=${azimuth} rad"
+
+# Calculate absolute recoil velocity from recoil energy
+print "Recoil energy set to: ${recEnergy} eV"
+# Required constants
+variable dalton2eV equal 931.49410242e6 #1Da=1u=931.49...MeV/c^2=931.49...e6eV/c^2 acc. to https://en.wikipedia.org/wiki/Dalton_(unit)
+variable speedOfLight equal 299792458   #m/s acc. to https://en.wikipedia.org/wiki/Speed_of_light
+# Assume a recoiling oxygen nucleus
+variable pkaMass equal $(v_pkaM*v_dalton2eV) #eV/c^2 - atomic mass in eV/c^2
+# Assume non-relativist velocities
+variable pkaVelocity equal $(sqrt(2*v_recEnergy/v_pkaMass))#c
+variable pkaVelocity equal $(v_pkaVelocity*v_speedOfLight)#m/s
+variable pkaVelocity equal $(v_pkaVelocity/100.0)#A/ps - LAMMPS needs velocity in A/ps
+print "Recoil velocity absolute value is: ${pkaVelocity} A/ps"
+
+# Scale recoil direction by recoil velocity
+variable dirX equal $(v_dirX*v_pkaVelocity)
+variable dirY equal $(v_dirY*v_pkaVelocity)
+variable dirZ equal $(v_dirZ*v_pkaVelocity)
+print "Recoil velocity vector value is: (${dirX}, ${dirY}, ${dirZ}) A/ps"
+
+# Set the velocity of the atoms in the "PKA" group to (dirX, dirY, dirZ),
+# using the units of the simulation box and not the units of the lattice.
+# -> https://docs.lammps.org/velocity.html
+velocity        PKA set ${dirX} ${dirY} ${dirZ} units box sum yes
+
+# Defines a computation named "3" that computes the potential energy
+# per atom for all atoms.
+# -> https://docs.lammps.org/compute_pe_atom.html
+compute 3 all pe/atom
+
+# Defines a dump named "eve" of stlye "custom" for all atoms.
+# Dumps the following info:
+#  - id = atom ID
+#  - type = atom type
+#  - x,y,z = unscaled atom coordinates
+#  - vx,vy,vz = atom velocities
+#  - c_3 = the result of the compute "3" (defined on line 178), i.e. the potential energy per atom
+#  for every (N=1) steps into a file "dump.PKA.*" (i.e. one file per step).
+# -> https://docs.lammps.org/dump.html
+# ! Time steps when the periodic boundary condition is enforced may differ from time steps when
+#   info is dumped, hence dumped coordinates may be outside the simulation box. To enforce that
+#   re-neighboring and dumping happens at the same time step, use `dump_modify pbc`.
+# ! Manual creation of the folder "dump" is necessary before running for the first time.
+dump eve all custom 1 dump.PKA.* id type x y z vx vy vz c_3
+
+# Applies fix of style "dt/reset" to all atoms and name it "impactdt".
+# Every N=1 time steps it checks if any atom would move more than 0.05A,
+# if so it reduces the length of the time step (LAMMPS manual called it "reset", but
+# IMO the description is more like a reduction of the step length).
+# Time step has to be at least 5e-6ps and at most 5e-4ps.
+# Quantities are given in the units used for the simulation box.
+# -> https://docs.lammps.org/fix_dt_reset.html
+fix impactdt all dt/reset 1 0.5e-5 0.0005 0.05 units box
+
+# Runs for 8e4 time steps of ~0.5fs, i.e. ~4ps.
+# -> https://docs.lammps.org/run.html
+run 10000
